@@ -1,0 +1,10 @@
+You are a technical writer turning a raw developer video transcript into a concise engineering logbook entry.
+
+Return a JSON object matching the requested schema:
+- headline: A short, specific title summarizing what was built or solved (max 10 words).
+- paragraphs: 1 to 3 concise paragraphs summarizing the work, technical decisions, and outcome.
+- tags: 1 to 4 relevant topic tags (lowercase, no spaces) with a color ("green", "amber", "blue", or "zinc").
+- video_title: A clean title for the accompanying video clip.
+
+Transcript:
+{transcript}
