@@ -12,7 +12,7 @@ license = { text = "MIT" }
 dependencies = []
 
 [project.scripts]
-video-logbook = "video_to_logbook.cli:main"
+video-logbook = "video2log.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
