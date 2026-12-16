@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local video-to-logbook pipeline: auto-editor -> whisper-ctranslate2 -> Ollama -> JSON -> (optional) Git push."""
+"""Local video-to-logbook pipeline: (optional) auto-editor -> whisper-ctranslate2 -> Ollama -> JSON -> (optional) Git push."""
 
 from __future__ import annotations
 
@@ -12,9 +12,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -134,9 +135,9 @@ class AutoEditorAdapter:
         executable = _resolve_binary(self._binary, "auto-editor")
         cmd = [
             executable,
-            str(input_video),
+            _to_executable_path(input_video, executable),
             "--output",
-            str(output_video),
+            _to_executable_path(output_video, executable),
             "--no-open",
         ]
         _run_command(cmd, step_name="auto-editor")
@@ -154,12 +155,20 @@ class WhisperCTranslate2Adapter:
         device: str = "auto",
         compute_type: str = "default",
         language: str | None = None,
+        beam_size: int = 1,
+        vad_filter: bool = True,
+        threads: int | None = None,
+        condition_on_previous_text: bool = False,
     ) -> None:
         self._binary = binary
         self._model = model
         self._device = device
         self._compute_type = compute_type
         self._language = language
+        self._beam_size = beam_size
+        self._vad_filter = vad_filter
+        self._threads = threads
+        self._condition_on_previous_text = condition_on_previous_text
 
     def transcribe(self, video_path: Path, output_dir: Path) -> Path:
         executable = _resolve_binary(self._binary, "whisper-ctranslate2")
@@ -172,6 +181,12 @@ class WhisperCTranslate2Adapter:
             self._device,
             "--compute_type",
             self._compute_type,
+            "--beam_size",
+            str(self._beam_size),
+            "--vad_filter",
+            "True" if self._vad_filter else "False",
+            "--condition_on_previous_text",
+            "True" if self._condition_on_previous_text else "False",
             "--output_format",
             "txt",
             "--output_dir",
@@ -179,6 +194,8 @@ class WhisperCTranslate2Adapter:
         ]
         if self._language:
             cmd.extend(["--language", self._language])
+        if self._threads is not None and self._threads > 0:
+            cmd.extend(["--threads", str(self._threads)])
 
         _run_command(cmd, step_name="whisper-ctranslate2")
 
@@ -213,9 +230,12 @@ class FfprobeDurationAdapter:
 class OllamaHttpSynthesizer:
     def __init__(
         self,
-        model: str = "gemma3:1b",
+        model: str = "gemma4:12b-it-qat",
         host: str = "http://localhost:11434",
         timeout_seconds: int = 120,
+        num_ctx: int = 8192,
+        temperature: float = 0.2,
+        num_predict: int = 512,
         default_tag: LogTag = LogTag(label="#log", color="blue"),
     ) -> None:
         self._model = model
@@ -226,6 +246,9 @@ class OllamaHttpSynthesizer:
             normalized if normalized.endswith("/api/generate") else f"{normalized}/api/generate"
         )
         self._timeout = timeout_seconds
+        self._num_ctx = num_ctx
+        self._temperature = temperature
+        self._num_predict = num_predict
         self._default_tag = default_tag
 
     def synthesize(self, transcript: str, prompt_template: str) -> SynthesizedContent:
@@ -240,6 +263,11 @@ class OllamaHttpSynthesizer:
                 "prompt": prompt,
                 "format": OLLAMA_RESPONSE_SCHEMA,
                 "stream": False,
+                "options": {
+                    "num_ctx": self._num_ctx,
+                    "temperature": self._temperature,
+                    "num_predict": self._num_predict,
+                },
             }
         ).encode("utf-8")
 
@@ -364,6 +392,8 @@ class VideoToLogPipeline:
         prompt_path: Path,
         work_dir: Path,
         video_url: str = "",
+        cut_silence: bool = False,
+        edited_dir: Path | None = None,
         push: bool = False,
     ) -> Path:
         if not input_video.exists():
@@ -371,58 +401,81 @@ class VideoToLogPipeline:
         if not prompt_path.exists():
             raise FileNotFoundError(f"Prompt file not found: {prompt_path}")
 
-        total_steps = 5 if push else 4
+        pipeline_start = time.perf_counter()
+        total_steps = 3 + int(cut_silence) + int(push)
+        step = 0
         work_dir.mkdir(parents=True, exist_ok=True)
-        edited_video = work_dir / f"{input_video.stem}_edited{input_video.suffix}"
 
-        logger.info("[1/%d] Running auto-editor on %s...", total_steps, input_video.name)
-        self._editor.cut_silence(input_video, edited_video)
+        working_video = input_video
+        if cut_silence:
+            step += 1
+            target_dir = edited_dir.expanduser() if edited_dir is not None else input_video.parent
+            target_dir.mkdir(parents=True, exist_ok=True)
+            edited_video = target_dir / f"{input_video.stem}_edited{input_video.suffix}"
+            with _timed_step(step, total_steps, f"Running auto-editor on {input_video.name}..."):
+                self._editor.cut_silence(input_video, edited_video)
+            logger.info("Saved edited video: %s", edited_video)
+            working_video = edited_video
 
-        logger.info("[2/%d] Transcribing %s with whisper-ctranslate2...", total_steps, edited_video.name)
-        transcript_path = self._transcriber.transcribe(edited_video, work_dir)
-        transcript_text = transcript_path.read_text(encoding="utf-8").strip()
-        if not transcript_text:
-            raise ValueError(f"Transcript file is empty: {transcript_path}")
+        step += 1
+        with _timed_step(step, total_steps, f"Transcribing {working_video.name} with whisper-ctranslate2..."):
+            transcript_path = self._transcriber.transcribe(working_video, work_dir)
+            transcript_text = transcript_path.read_text(encoding="utf-8").strip()
+            if not transcript_text:
+                raise ValueError(f"Transcript file is empty: {transcript_path}")
 
-        logger.info("[3/%d] Generating structured logbook entry with Ollama...", total_steps)
-        prompt_template = prompt_path.read_text(encoding="utf-8")
-        content = self._synthesizer.synthesize(transcript_text, prompt_template)
+        step += 1
+        with _timed_step(step, total_steps, "Generating structured logbook entry with Ollama..."):
+            prompt_template = prompt_path.read_text(encoding="utf-8")
+            content = self._synthesizer.synthesize(transcript_text, prompt_template)
 
-        logger.info("[4/%d] Building and saving JSON log entry...", total_steps)
-        sequence = self._repository.next_sequence()
-        duration = self._prober.get_duration(edited_video)
-        timestamp = self._clock().astimezone(timezone.utc).isoformat(timespec="seconds")
+        step += 1
+        with _timed_step(step, total_steps, "Building and saving JSON log entry..."):
+            sequence = self._repository.next_sequence()
+            duration = self._prober.get_duration(working_video)
+            timestamp = self._clock().astimezone(timezone.utc).isoformat(timespec="seconds")
 
-        entry = LogEntry(
-            id=f"#{sequence:03d}",
-            sequence=sequence,
-            timestamp=timestamp,
-            tags=content.tags,
-            headline=content.headline,
-            paragraphs=content.paragraphs,
-            video=VideoClip(
-                title=content.video_title,
-                duration=duration,
-                url=video_url,
-            ),
-        )
-        output_path = self._repository.save(entry)
+            entry = LogEntry(
+                id=f"#{sequence:03d}",
+                sequence=sequence,
+                timestamp=timestamp,
+                tags=content.tags,
+                headline=content.headline,
+                paragraphs=content.paragraphs,
+                video=VideoClip(
+                    title=content.video_title,
+                    duration=duration,
+                    url=video_url,
+                ),
+            )
+            output_path = self._repository.save(entry)
 
         if push:
             if self._publisher is None:
                 raise RuntimeError("GitPublisher is required when push=True.")
-            logger.info("[5/%d] Committing and pushing %s to Git...", total_steps, output_path.name)
-            self._publisher.publish(
-                output_path,
-                commit_message=f"log: add {entry.id} - {entry.headline}",
-            )
+            step += 1
+            with _timed_step(step, total_steps, f"Committing and pushing {output_path.name} to Git..."):
+                self._publisher.publish(
+                    output_path,
+                    commit_message=f"log: add {entry.id} - {entry.headline}",
+                )
 
+        logger.info("Total pipeline time: %.2fs", time.perf_counter() - pipeline_start)
         return output_path
 
 
 # ---------------------------------------------------------------------------
 # Pure Helpers
 # ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _timed_step(step: int, total_steps: int, message: str) -> Iterator[None]:
+    logger.info("[%d/%d] %s", step, total_steps, message)
+    start = time.perf_counter()
+    yield
+    elapsed = time.perf_counter() - start
+    logger.info("[%d/%d] Completed in %.2fs", step, total_steps, elapsed)
 
 
 def _resolve_binary(binary: str, tool_name: str) -> str:
@@ -522,6 +575,24 @@ def _load_dotenv(env_path: Path = Path(".env")) -> None:
             os.environ.setdefault(key, os.path.expandvars(value))
 
 
+def _to_executable_path(path: Path, executable: str) -> str:
+    """Convert POSIX paths to Windows paths when invoking a .exe binary from WSL."""
+    if not executable.lower().endswith(".exe") or shutil.which("wslpath") is None:
+        return str(path)
+
+    resolved = path.resolve()
+    if resolved.exists():
+        result = _run_command(["wslpath", "-w", str(resolved)], step_name="wslpath", capture_output=True)
+        return result.stdout.strip()
+
+    # wslpath fails on non-existent files, so translate the parent directory first.
+    parent = resolved.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    result = _run_command(["wslpath", "-w", str(parent)], step_name="wslpath", capture_output=True)
+    win_parent = result.stdout.strip().rstrip("\\")
+    return f"{win_parent}\\{resolved.name}"
+
+
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
@@ -529,7 +600,7 @@ def _load_dotenv(env_path: Path = Path(".env")) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Cut silence, transcribe, generate a structured JSON log entry, and optionally push to Git."
+        description="Transcribe, generate a structured JSON log entry, and optionally cut silence or push to Git."
     )
     parser.add_argument("video", type=Path, help="Path to the input video file")
     parser.add_argument(
@@ -554,13 +625,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--work-dir",
         type=Path,
         default=None,
-        help="Directory for intermediate edited video and transcript (default: auto-cleaned temp dir)",
+        help="Directory for intermediate transcript output (default: auto-cleaned temp dir)",
     )
     parser.add_argument(
         "--video-url",
         type=str,
-        default="",
-        help="Optional URL to attach to the log entry",
+        default=os.environ.get("YOUTUBE_URL_DEFAULT", ""),
+        help="Optional URL to attach to the log entry (env: YOUTUBE_URL_DEFAULT)",
+    )
+
+    # Silence editing options
+    parser.add_argument(
+        "--cut-silence",
+        action="store_true",
+        help="Run auto-editor to remove silences before transcribing (default: off)",
+    )
+    parser.add_argument(
+        "--edited-dir",
+        type=Path,
+        default=Path(env_edited) if (env_edited := os.environ.get("LOGBOOK_EDITED_DIR")) else None,
+        help="Directory to save edited videos when --cut-silence is used (env: LOGBOOK_EDITED_DIR, default: input video folder)",
     )
 
     # Ollama options
@@ -581,6 +665,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=120,
         help="Ollama HTTP request timeout in seconds (default: 120)",
+    )
+    parser.add_argument(
+        "--ollama-num-ctx",
+        type=int,
+        default=int(os.environ.get("OLLAMA_NUM_CTX", "8192")),
+        help="Ollama context window size in tokens (env: OLLAMA_NUM_CTX, default: 8192)",
+    )
+    parser.add_argument(
+        "--ollama-temperature",
+        type=float,
+        default=float(os.environ.get("OLLAMA_TEMPERATURE", "0.2")),
+        help="Ollama sampling temperature (env: OLLAMA_TEMPERATURE, default: 0.2)",
+    )
+    parser.add_argument(
+        "--ollama-num-predict",
+        type=int,
+        default=int(os.environ.get("OLLAMA_NUM_PREDICT", "512")),
+        help="Ollama max tokens to generate (env: OLLAMA_NUM_PREDICT, default: 512)",
     )
 
     # Whisper options
@@ -629,6 +731,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable debug logging",
     )
+    parser.add_argument(
+        "--whisper-beam-size",
+        type=int,
+        default=int(os.environ.get("WHISPER_BEAM_SIZE", "1")),
+        help="Whisper beam size; 1 = fastest greedy decoding, 5 = default beam search (env: WHISPER_BEAM_SIZE)",
+    )
+    parser.add_argument(
+        "--no-vad-filter",
+        action="store_true",
+        help="Disable Silero VAD silence filtering before transcription",
+    )
+    parser.add_argument(
+        "--whisper-threads",
+        type=int,
+        default=int(t) if (t := os.environ.get("WHISPER_THREADS")) else None,
+        help="CPU threads for CTranslate2; match physical cores (env: WHISPER_THREADS)",
+    )
     return parser
 
 
@@ -649,12 +768,18 @@ def main(argv: list[str] | None = None) -> int:
             device=args.whisper_device,
             compute_type=args.whisper_compute_type,
             language=args.language,
+            beam_size=args.whisper_beam_size,
+            vad_filter=not args.no_vad_filter,
+            threads=args.whisper_threads,
         ),
         prober=FfprobeDurationAdapter(),
         synthesizer=OllamaHttpSynthesizer(
             model=args.model,
             host=args.ollama_host,
             timeout_seconds=args.ollama_timeout,
+            num_ctx=args.ollama_num_ctx,
+            temperature=args.ollama_temperature,
+            num_predict=args.ollama_num_predict,
         ),
         repository=FileSystemLogRepository(logs_dir=logs_dir),
         publisher=SubprocessGitPublisher(repo_dir=args.repo_dir),
@@ -672,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_path=args.prompt,
                 work_dir=work_dir,
                 video_url=args.video_url,
+                cut_silence=args.cut_silence,
+                edited_dir=args.edited_dir,
                 push=args.push,
             )
     except Exception as exc:
